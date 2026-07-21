@@ -1,126 +1,111 @@
 pub mod parse;
 use parse::*;
+use std::io::{self, BufRead, Read};
 
-// подсказка: лучше использовать enum и match
-/// Режим чтения из логов всего подряд
-pub const READ_MODE_ALL: u8 = 0;
-/// Режим чтения из логов только ошибок
-pub const READ_MODE_ERRORS: u8 = 1;
-/// Режим чтения из логов только операций, касающихся деген
-pub const READ_MODE_EXCHANGES: u8 = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Читать из логов всё подряд.
+    All,
+    /// Читать из логов только ошибки.
+    Errors,
+    /// Читать из логов только операции, меняющие счета.
+    Exchanges,
+}
 
-/// Обёртка, без которой не выполнено требование `std::io::BufReader<T: std::io::Read>`
-#[derive(Debug)]
-struct RefMutWrapper<'a, T>(std::cell::RefMut<'a, T>);
-impl<'a, T> std::io::Read for RefMutWrapper<'a, T>
-where T: std::io::Read
-{
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+/// Режим чтения из логов всего подряд.
+pub const READ_MODE_ALL: ReadMode = ReadMode::All;
+/// Режим чтения из логов только ошибок.
+pub const READ_MODE_ERRORS: ReadMode = ReadMode::Errors;
+/// Режим чтения из логов только операций, касающихся денег.
+pub const READ_MODE_EXCHANGES: ReadMode = ReadMode::Exchanges;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidReadMode(pub u8);
+
+impl std::fmt::Display for InvalidReadMode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unknown read mode {}", self.0)
     }
 }
 
-/// Для `Box<dyn много трейтов, помимо auto-трейтов>`, (`rustc E0225`)
-/// `only auto traits can be used as additional traits in a trait object`
-/// `consider creating a new trait with all of these as supertraits and using that trait here instead`
-pub trait MyReader: std::io::Read + std::fmt::Debug + 'static
-{}
-impl<T: std::io::Read + std::fmt::Debug + 'static> MyReader for T
-{}
-// подсказка: вместо trait-объекта можно дженерик
+impl std::error::Error for InvalidReadMode {}
+
+impl TryFrom<u8> for ReadMode {
+    type Error = InvalidReadMode;
+
+    fn try_from(mode: u8) -> Result<Self, Self::Error> {
+        match mode {
+            0 => Ok(Self::All),
+            1 => Ok(Self::Errors),
+            2 => Ok(Self::Exchanges),
+            mode => Err(InvalidReadMode(mode)),
+        }
+    }
+}
+
 /// Итератор, на выходе которого - строки распарсенной структуры данных
-#[derive(Debug)]
-struct LogIterator {
-    lines: std::iter::Filter<std::io::Lines<std::io::BufReader<RefMutWrapper<'static, Box<dyn MyReader>>>>,fn(&Result<String,std::io::Error>)->bool>,
-    reader_rc: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>,
+struct LogIterator<R: BufRead> {
+    lines: io::Lines<R>,
 }
-impl LogIterator {
-    fn new(r: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>) -> Self {
-        use std::io::BufRead;
-        // подсказка: unsafe избыточен, да и весь rc - тоже
-        // примечание автора прототипа:
-        // > Мотивация: хочу позаимствовать RefCell,
-        // > но боюсь, что Rc протухнет - поэтому буду хранить и Rc и RefMut.
-        // > Я знаю, что деструкторы полей структуры вызываются в
-        // > порядке объявления в структуре - то есть сначала будет удалён
-        // > мой RefMutWrapper, а уже потом и весь исходный reader_rc
-        let the_borrow = r.borrow_mut();
-        let the_borrow = unsafe{std::mem::transmute::<_,_>(the_borrow)};
-        Self{
-            lines: std::io::BufReader::with_capacity(4096, RefMutWrapper(the_borrow))
-                       .lines()
-                       .filter(
-                           |line_res|
-                           !line_res.as_ref().ok()
-                               .map(|line| line.trim().is_empty())
-                               .unwrap_or(false)
-                        ),
-            reader_rc: r,
+impl<R: BufRead> LogIterator<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            lines: reader.lines(),
         }
     }
 }
-impl Iterator for LogIterator {
-    type Item = parse::LogLine;
+impl<R: BufRead> Iterator for LogIterator<R> {
+    type Item = io::Result<parse::LogLine>;
+
     fn next(&mut self) -> Option<Self::Item> {
-        let line = self.lines.next()?.ok()?;
-        let (remaining, result) = LOG_LINE_PARSER.parse(line.trim().to_string()).ok()?;
-        remaining.trim().is_empty().then_some(result)
+        self.lines.by_ref().find_map(|line| match line {
+            Ok(line) if line.trim().is_empty() => None,
+            Ok(line) => parse_log_line(line.trim())
+                .ok()
+                .and_then(|(remaining, result)| remaining.trim().is_empty().then_some(Ok(result))),
+            Err(error) => Some(Err(error)),
+        })
     }
 }
 
-// подсказка: RefCell вообще не нужен
 /// Принимает поток байт, отдаёт отфильтрованные и распарсенные логи
-pub fn read_log(input: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>>, mode: u8, request_ids: Vec<u32>) -> Vec<LogLine> {
-    let logs = LogIterator::new(input);
-    let mut collected = Vec::new();
-    // подсказка: можно обойтись итераторами
-    for log in logs {
-        if request_ids.is_empty() || {
-            let mut request_id_found = false;
-            for request_id in &request_ids {
-                if *request_id == log.request_id {
-                    request_id_found = true;
-                    break;
-                }
-            }
-            request_id_found
-        }
-        // подсказка: лучше match
-        && if mode == READ_MODE_ALL {
-                true
-            }
-            else if mode == READ_MODE_ERRORS {
-                matches!(
-                    &log.kind,
-                    LogKind::System(
-                        SystemLogKind::Error(_)) | LogKind::App(AppLogKind::Error(_)
-                    )
-                )
-            }
-            else if mode == READ_MODE_EXCHANGES {
-                matches!(
-                    &log.kind,
-                    LogKind::App(AppLogKind::Journal(
-                        AppLogJournalKind::BuyAsset(_)
-                        | AppLogJournalKind::SellAsset(_)
-                        | AppLogJournalKind::CreateUser{..}
-                        | AppLogJournalKind::RegisterAsset{..}
-                        | AppLogJournalKind::DepositCash(_)
-                        | AppLogJournalKind::WithdrawCash(_)
-                    ))
-                )
-            }
-            else {
-                // подсказка: паниковать в библиотечном коде - нехорошо
-                panic!("unknown mode {}", mode)
-            }
-        {
-            collected.push(log);
-        }
-    }
-    collected
+pub fn read_log<R: Read>(
+    input: R,
+    mode: ReadMode,
+    request_ids: &[u32],
+) -> io::Result<Vec<LogLine>> {
+    let logs = LogIterator::new(io::BufReader::with_capacity(4096, input));
+    logs.filter(|log| match log {
+        Ok(log) => matches_request(log, request_ids) && matches_mode(log, mode),
+        Err(_) => true,
+    })
+    .collect()
 }
 
+fn matches_request(log: &LogLine, request_ids: &[u32]) -> bool {
+    request_ids.is_empty() || request_ids.contains(&log.request_id)
+}
+
+fn matches_mode(log: &LogLine, mode: ReadMode) -> bool {
+    match mode {
+        ReadMode::All => true,
+        ReadMode::Errors => matches!(
+            &log.kind,
+            LogKind::System(SystemLogKind::Error(_)) | LogKind::App(AppLogKind::Error(_))
+        ),
+        ReadMode::Exchanges => matches!(
+            &log.kind,
+            LogKind::App(AppLogKind::Journal(
+                AppLogJournalKind::BuyAsset(_)
+                    | AppLogJournalKind::SellAsset(_)
+                    | AppLogJournalKind::CreateUser { .. }
+                    | AppLogJournalKind::RegisterAsset { .. }
+                    | AppLogJournalKind::DepositCash(_)
+                    | AppLogJournalKind::WithdrawCash(_)
+            ))
+        ),
+    }
+}
 
 #[cfg(test)]
 mod test {
@@ -192,17 +177,44 @@ App::Trace GetResponse "Ok" requestid=10
 App::Journal BuyAsset UserBacket{"user_id":"Alice","backet":Backet{"asset_id":"milk","count":5,},} requestid=10
         "#;
 
-
     #[test]
     fn test_all() {
-        let refcell1: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>> = std::rc::Rc::new(std::cell::RefCell::new(Box::new(SOURCE1.as_bytes())));
-        assert_eq!(read_log(refcell1.clone(), READ_MODE_ALL, vec![]).len(), 1);
-        let refcell: std::rc::Rc<std::cell::RefCell<Box<dyn MyReader>>> = std::rc::Rc::new(std::cell::RefCell::new(Box::new(SOURCE.as_bytes())));
-        let all_parsed = read_log(refcell.clone(), READ_MODE_ALL, vec![]);
+        assert_eq!(
+            read_log(SOURCE1.as_bytes(), READ_MODE_ALL, &[])
+                .unwrap()
+                .len(),
+            1
+        );
+        let all_parsed = read_log(SOURCE.as_bytes(), READ_MODE_ALL, &[]).unwrap();
         println!("all parsed:");
-        all_parsed.iter().for_each(|parsed| println!("  {:?}", parsed));
+        all_parsed
+            .iter()
+            .for_each(|parsed| println!("  {:?}", parsed));
         // 2 для начала и конца строки (чтобы первая и последняя кавычки на отдельных строках были)
         // второе число - число пустых строк, которые оставлены для удобства чтения
-        assert_eq!(all_parsed.len(), SOURCE.lines().count()-2-7);
+        assert_eq!(all_parsed.len(), SOURCE.lines().count() - 2 - 7);
+    }
+
+    #[test]
+    fn test_filters() {
+        assert_eq!(
+            read_log(SOURCE.as_bytes(), READ_MODE_ERRORS, &[])
+                .unwrap()
+                .len(),
+            7
+        );
+        assert_eq!(
+            read_log(SOURCE.as_bytes(), READ_MODE_EXCHANGES, &[])
+                .unwrap()
+                .len(),
+            6
+        );
+        assert_eq!(
+            read_log(SOURCE.as_bytes(), READ_MODE_ALL, &[3])
+                .unwrap()
+                .len(),
+            8
+        );
+        assert_eq!(ReadMode::try_from(42), Err(InvalidReadMode(42)));
     }
 }

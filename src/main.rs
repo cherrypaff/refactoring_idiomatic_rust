@@ -49,19 +49,41 @@
 //   --- нет сети
 //   --- отказано в доступе
 fn main() {
-    println!("Placeholder для экспериментов с cli");
-
-    let parsing_demo = r#"[UserBackets{"user_id":"Bob","backets":[Backet{"asset_id":"milk","count":3,},],},]"#.to_string();
-    let announcements = analysis::parse::just_parse_anouncements(parsing_demo).unwrap();
-    println!("demo-parsed: {:?}", announcements);
-
-    let args = std::env::args().collect::<Vec<_>>();
-    let filename = args[1].clone();
-    println!("Trying opening file '{}' from directory '{}'", filename, std::env::current_dir().unwrap().to_string_lossy());
-    let file: std::rc::Rc<std::cell::RefCell<Box<dyn analysis::MyReader>>> = std::rc::Rc::new(std::cell::RefCell::new(Box::new(std::fs::File::open(filename).unwrap())));
-
-    let logs = analysis::read_log(file.clone(), analysis::READ_MODE_ALL, vec![]);
-    println!("got logs:");
-    logs.iter().for_each(|parsed| println!("  {:?}", parsed));
+    if let Err(error) = run() {
+        eprintln!("Ошибка: {error}");
+        std::process::exit(1);
+    }
 }
 
+fn run() -> Result<(), String> {
+    println!("Placeholder для экспериментов с cli");
+
+    let parsing_demo =
+        r#"[UserBackets{"user_id":"Bob","backets":[Backet{"asset_id":"milk","count":3,},],},]"#;
+    let announcements = analysis::parse::just_parse_announcements(parsing_demo)
+        .map_err(|_| "не удалось распарсить демонстрационные объявления".to_string())?;
+    println!("demo-parsed: {:?}", announcements);
+
+    let filename = match std::env::args().nth(1) {
+        Some(name) => name,
+        None => {
+            eprintln!("Ошибка: Пожалуйста, передайте имя файла как аргумент командной строки.");
+            "example.log".to_owned()
+        }
+    };
+    let current_dir = std::env::current_dir()
+        .map_err(|error| format!("не удалось получить текущую директорию: {error}"))?;
+    println!(
+        "Trying opening file '{}' from directory '{}'",
+        filename,
+        current_dir.to_string_lossy()
+    );
+    let file = std::fs::File::open(&filename)
+        .map_err(|error| format!("не удалось открыть файл '{filename}': {error}"))?;
+
+    let logs = analysis::read_log(file, analysis::READ_MODE_ALL, &[])
+        .map_err(|error| format!("не удалось прочитать логи: {error}"))?;
+    println!("got logs:");
+    logs.iter().for_each(|parsed| println!("  {:?}", parsed));
+    Ok(())
+}
